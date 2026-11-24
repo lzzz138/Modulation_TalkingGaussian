@@ -15,7 +15,10 @@ CONFIG_KEYS = ('pose_visibility_deformation', 'pcv_start', 'pcv_ramp_steps',
                'geometry_mod_map_res', 'geometry_mod_condition_scale', 'audio_extractor', 'sh_degree')
 
 def config(args):
-    return {k: getattr(args, k) for k in CONFIG_KEYS}
+    values = {k: getattr(args, k) for k in CONFIG_KEYS}
+    if getattr(args, "disable_qgsfm", False):
+        values["disable_qgsfm"] = True
+    return values
 
 def sha256(path):
     h = hashlib.sha256()

@@ -306,18 +306,21 @@ class MotionNetwork(nn.Module):
         multiscale_value = getattr(args, 'geometry_mod_multiscale', 1)
         if multiscale_value not in (0, 1):
             raise ValueError('geometry_mod_multiscale must be 0 or 1.')
-        self.geometry_mod_multiscale = bool(multiscale_value)
-        self.geometry_modulator = AudioUpperFaceGeometryModulator(
-            audio_dim=self.audio_dim,
-            upper_dim=self.eye_dim,
-            plane_dim=self.in_dim_xy,
-            map_res=getattr(args, 'geometry_mod_map_res', 16),
-            multiscale=self.geometry_mod_multiscale,
-        )
-        if self.geometry_mod_multiscale:
-            self.scale_router = GaussianScaleRouter(self.in_dim)
+        self.disable_qgsfm = bool(getattr(args, "disable_qgsfm", False))
+        self.geometry_mod_multiscale = bool(multiscale_value) and not self.disable_qgsfm
+        if not self.disable_qgsfm:
+            self.geometry_modulator = AudioUpperFaceGeometryModulator(
+                audio_dim=self.audio_dim,
+                upper_dim=self.eye_dim,
+                plane_dim=self.in_dim_xy,
+                map_res=getattr(args, 'geometry_mod_map_res', 16),
+                multiscale=self.geometry_mod_multiscale,
+            )
+            if self.geometry_mod_multiscale:
+                self.scale_router = GaussianScaleRouter(self.in_dim)
         self.geometry_modulation_strength = 1.0
-        self.condition_residual_scale = getattr(args, 'geometry_mod_condition_scale', 0.1)
+        self.condition_residual_scale = (1.0 if self.disable_qgsfm else
+                                         getattr(args, 'geometry_mod_condition_scale', 0.1))
 
         # rot: 4   xyz: 3   opac: 1  scale: 3
         self.out_dim = 11
@@ -458,21 +461,28 @@ class MotionNetwork(nn.Module):
         enc_a = self.encode_audio(a)
         enc_e_global = self.encode_upper_face(e)
 
-        gamma_beta, gate = self.geometry_modulator(enc_a, enc_e_global)
         routing_weights = None
-        if self.geometry_mod_multiscale:
-            if gaussian_scaling is None:
-                raise ValueError(
-                    'gaussian_scaling is required for multi-scale modulation.'
+        if self.disable_qgsfm:
+            plane_feats_dyn = plane_feats
+            modulation_tv = x.new_zeros(())
+            modulation_overlap = x.new_zeros(())
+        else:
+            gamma_beta, gate = self.geometry_modulator(enc_a, enc_e_global)
+            if self.geometry_mod_multiscale:
+                if gaussian_scaling is None:
+                    raise ValueError(
+                        'gaussian_scaling is required for multi-scale modulation.'
+                    )
+                if gaussian_scaling.shape != x.shape:
+                    raise ValueError('gaussian_scaling must have shape [N, 3].')
+                routing_weights = self.scale_router(
+                    torch.cat(plane_feats, dim=-1), gaussian_scaling
                 )
-            if gaussian_scaling.shape != x.shape:
-                raise ValueError('gaussian_scaling must have shape [N, 3].')
-            routing_weights = self.scale_router(
-                torch.cat(plane_feats, dim=-1), gaussian_scaling
+            plane_feats_dyn = self.apply_geometry_modulation(
+                plane_coords, plane_feats, gamma_beta, routing_weights
             )
-        plane_feats_dyn = self.apply_geometry_modulation(
-            plane_coords, plane_feats, gamma_beta, routing_weights
-        )
+            modulation_tv = self.modulation_tv_loss(gamma_beta)
+            modulation_overlap = self.gate_overlap_loss(gate)
         enc_x_dyn = torch.cat(plane_feats_dyn, dim=-1)
 
         enc_a = enc_a.repeat(enc_x_dyn.shape[0], 1)
@@ -500,8 +510,8 @@ class MotionNetwork(nn.Module):
             'd_scale': d_scale,
             'ambient_aud' : aud_ch_att.norm(dim=-1, keepdim=True),
             'ambient_eye' : eye_att.norm(dim=-1, keepdim=True),
-            'modulation_tv': self.modulation_tv_loss(gamma_beta),
-            'modulation_gate_overlap': self.gate_overlap_loss(gate),
+            'modulation_tv': modulation_tv,
+            'modulation_gate_overlap': modulation_overlap,
             'scale_routing_mean': (
                 routing_weights.mean(dim=0)
                 if routing_weights is not None
@@ -522,9 +532,10 @@ class MotionNetwork(nn.Module):
             {'params': self.encoder_xy.parameters(), 'lr': lr},
             {'params': self.encoder_yz.parameters(), 'lr': lr},
             {'params': self.encoder_xz.parameters(), 'lr': lr},
-            {'params': self.geometry_modulator.parameters(), 'lr': lr_net, 'weight_decay': wd},
             {'params': self.sigma_net.parameters(), 'lr': lr_net, 'weight_decay': wd},
         ]
+        if not self.disable_qgsfm:
+            params.insert(4, {'params': self.geometry_modulator.parameters(), 'lr': lr_net, 'weight_decay': wd})
         if self.geometry_mod_multiscale:
             params.append({
                 'params': self.scale_router.parameters(),

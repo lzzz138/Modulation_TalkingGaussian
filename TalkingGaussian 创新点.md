@@ -19,7 +19,7 @@
 
    在 3DMM 粗跟踪之后、生成 `transforms_train.json` 和 `transforms_val.json` 之前，从可靠训练帧建立人物专属 canonical 特征模板，让每帧直接对齐同一模板，并通过连续置信度与全序列 SE(3) 时间约束修正相机姿态。
 
-3. **PCV-DF：姿态条件化的可见性感知形变场（待验证）**
+3. **PCV-DF：姿态条件化的可见性感知形变场**
 
    在固定 CFHS 相机下，使用当前姿态、观察方向和模型深度可见性，为原 QGSFM 位移添加小幅残差。
 
@@ -84,13 +84,15 @@ QGSFM 将 SQAF 和 GSAM 视为同一调制链路的两个组成部分：SQAF 解
 
 #### 12.1.1 要解决的问题
 
-Face branch 同时接收语音和上半脸 AU。两类条件的作用区域和物理含义不同：语音主要驱动与发音
-相关的下半脸运动，AU 则提供眨眼、眉眼和上半脸表情。如果只把两个全局向量直接拼接到每个
-Gaussian 的特征上，网络需要同时学习“条件是什么”和“条件应当作用在哪里”，容易产生空间上
-过于一致的响应，也难以抑制音频与 AU 在无关区域的干扰。
+**核心问题：异构驱动条件与面部局部空间表征之间的适配不足（Condition–Representation Alignment）。**
 
-当前方法使用可学习的三平面 query 作为空间载体。音频和 AU 分别形成候选特征，门控网络在
-每个 plane 的每个空间位置选择两类条件的相对贡献，随后生成具有明确空间布局的调制图。
+在单目音频驱动说话人合成中，语音与上半脸 AU 具有不同的物理含义和空间作用规律：语音主要提供发音相关运动信息，AU 提供眨眼、眉眼等上半脸表情信息；两者也可能在局部区域产生协同作用。不同面部位置对这两类条件的依赖程度会随当前发音和表情发生变化。
+
+原始 [TalkingGaussian](https://github.com/Fictionarry/TalkingGaussian/blob/main/scene/motion_net.py) 已通过 `aud_ch_att_net` 和 `eye_att_net`，基于 Gaussian 空间编码分别调节音频与 AU 特征。因此，不能将其描述为完全缺少空间感知或简单地将两个全局条件直接拼接。其可改进之处在于：逐点条件注意力没有显式建立共享规范空间中的动态音频–AU 融合表示，也没有直接建模两类条件随当前帧变化的空间相对贡献。
+
+SQAF 使用可学习的三平面 query 作为共享空间载体，分别构造音频和 AU 候选特征，并通过逐位置 softmax 门控生成随当前条件变化的融合特征图。这为后续 Gaussian 的尺度自适应调制提供统一空间表示。
+
+该问题在普通说话、眨眼、表情变化及自然转头时均存在，不以极端头部姿态为前提。门控的空间专门化及其对局部运动质量的贡献需要通过消融和可视化验证。
 
 #### 12.1.2 可学习 Plane Query
 
@@ -203,15 +205,15 @@ Gaussian 应从哪种空间分辨率读取调制”，从 `F16` 构建多尺度�
 
 #### 12.2.1 要解决的问题
 
-原来的空间调制只生成固定分辨率的 `16×16` 调制图。对所有 Gaussian 使用同一空间分辨率，
-无法显式区分以下需求：
+**核心问题：统一调制尺度难以显式适配非均匀 Gaussian 的空间表征。**
 
-- 大 Gaussian 或平滑区域更适合低分辨率调制，以表达稳定的低频运动；
-- densification 后的小 Gaussian、眼睑和嘴角等区域需要更高分辨率调制，以保留局部变化；
-- 不同 Gaussian 的空间尺寸和各向异性不同，对调制尺度的需求也不应完全相同。
+面部动态具有不同空间尺度：眼睑、嘴角等区域可能需要更细粒度的运动表达，而脸颊等区域可能需要更连续的局部运动。经过增密和优化后，Gaussian 基元的基础尺寸、各向异性及空间支持范围也不相同。
 
-因此，当前 Face branch 在保持原有 HashGrid、注意力和 deformation MLP 不变的前提下，新增
-多尺度调制金字塔和 Gaussian 级尺度路由器。
+原始 TalkingGaussian 已使用多层三平面 HashGrid 编码，因此不能声称其不具备多尺度空间表示。这里的不足特指条件调制没有显式根据各 Gaussian 的基础尺度选择或混合调制分辨率。在本项目的固定分辨率调制对照中，所有 Gaussian 均读取同一 `16×16` 条件调制图，难以主动适配上述表征差异。
+
+GSAM 基于 SQAF 的共享融合特征构建 `8×8`、`16×16`、`32×32` 调制金字塔，结合静态空间编码和 canonical/base scale，学习每个 Gaussian 的尺度混合权重，并通过 FiLM 调制其空间特征。目标是使基础形变场具有更灵活的区域与尺度表达能力。
+
+不同尺度的实际作用应由路由权重、固定尺度及均匀融合消融验证，而不预设大 Gaussian 必然选择低分辨率、小 Gaussian 必然选择高分辨率。
 
 #### 12.2.2 多尺度调制金字塔
 
@@ -425,17 +427,15 @@ bash scripts/train_xx.sh data/<ID> output/<run_name> <GPU_ID> 0
 
 ### 13.1 它要解决什么问题
 
-TalkingGaussian 先通过 3DMM tracking 得到每帧头部姿态，再把姿态写入
-`transforms_train.json` 和 `transforms_val.json`。训练时，Face 和 Mouth 两组 Gaussian 都使用这套相机变换。如果某一帧的旋转或平移有一点误差，渲染结果就会表现为整个头部突然移动；网络
-还可能把相机误差错误地学习成面部形变。
+**核心问题：全局位姿误差对局部非刚性形变学习的干扰（Canonical Coordinate Reliability）。**
 
-这个问题在大角度转头时尤其明显：一侧脸被遮挡、轮廓点的语义发生变化、嘴眼区域又受到表情
-影响，逐帧 3DMM tracking 很容易产生小幅跳变。
+TalkingGaussian 从单目视频通过 3DMM tracking 估计逐帧头部姿态，并将相应相机外参写入 `transforms_train.json` 和 `transforms_val.json`，供 Face 和 Mouth 两组 Gaussian 共同使用。二维重建误差同时受到全局投影与局部形变影响；当粗跟踪存在旋转或平移误差时，运动网络可能通过不必要的局部非刚性位移补偿全局刚性误差，影响局部运动表达及时间一致性。
 
-CFHS 的核心思路可以概括为：
+这种问题不要求头部达到接近 90° 的极端侧脸。正常说话时的轻微头动、自然转头、眨眼、张嘴、局部自遮挡和检测噪声均可能影响跟踪可靠性。较大姿态只是可能放大上述问题的困难场景，而非本方法成立的必要前提。
 
-> 先从同一个人的可靠帧中建立一个统一头部特征模板，再让每一帧直接寻找自己在该模板中的
-> 位置，最后对整段姿态修正施加时间约束。
+CFHS 的目标是在学习 Gaussian 动态形变之前，建立更加可靠的规范坐标与相机轨迹，而不是学习新的非刚性运动场。它从可靠训练帧中构建人物专属 canonical 特征模板；在 `expression_invariant` 模式下，通过表情 PCA 和加权岭回归分离表情相关特征变化，估计基准模板。随后固定 3DMM 几何与表情参数，对每帧进行直接 SE(3) 残差对齐，再结合连续置信度及全序列时间约束稳定修正量。
+
+[DenseMarks](https://arxiv.org/abs/2511.02830) 原论文已经将规范特征用于 FLAME/VHAP 单目头部跟踪，并估计人物相关的 UV 特征纹理。本文不能将使用 DenseMarks 或构建人物模板本身作为首次贡献。CFHS 的差异化设计是表情相关变化分离、可靠锚点模板、连续置信度控制及残差时序优化的组合；其独立贡献需要与普通 DenseMarks 特征对齐、模板模式及时间平滑对照验证。
 
 它位于粗 3DMM tracking 与 transforms 生成之间：
 
@@ -726,7 +726,22 @@ DenseMarks 提取环境要求 Python 3.10 或更高；几何可见性和对齐�
 
 ---
 
-## 14. 创新点三（待验证）：PCV-DF 姿态条件化的可见性感知形变场
+
+## 14. 创新点三：PCV-DF 姿态条件化的可见性感知形变场
+
+### 14.1 要解决的问题
+
+**核心问题：基础面部形变场对当前局部观测条件的适应不足（Observation-Aware Deformation Refinement）。**
+
+即使使用较可靠的相机位姿，并通过 QGSFM 增强基础运动场表达能力，单目视频中不同 Gaussian 所获得的二维观测约束仍然不均衡。自然转头、面部轮廓变化及局部非刚性运动会改变表面的投影面积、遮挡关系和局部几何误差在渲染中的表现。该问题在普通姿态变化下同样存在。
+
+QGSFM 主要依赖规范空间位置、音频与 AU 预测基础形变，尚未显式利用当前形变后的几何可见性。全局相机姿态也不能直接描述每个 Gaussian 的局部观察状态：同一帧中，鼻梁、两侧脸颊及轮廓附近的 Gaussian 可能具有不同的深度一致性和可见程度。
+
+PCV-DF 利用固定相机和基础形变后的 Face Gaussian 进行无梯度低分辨率预渲染，从深度与 alpha 构建逐 Gaussian 可见性近似，结合相机旋转、逐点视线方向及基础运动特征，预测带门控的有界位置残差。其目标是在保留音频/AU 驱动基础形变的同时，补偿与观察条件相关的局部残余重建误差，而不是重新估计相机或重新预测完整运动场。
+
+需要明确：真实三维表情不会因观察视角变化而任意改变。预渲染可见性来自当前模型，不是真实可见性标签，也不是经过校准的观测不确定性。PCV-DF 的姿态相关残差可能吸收相机或外观误差，因此渲染质量改善不能直接证明真实三维几何更准确。现有完整模型对 B 组已有初步正向结果，但可见性本身的独立贡献仍须通过等容量和仅姿态条件消融，以及固定音频/AU 的相机扫描验证。
+
+### 14.2 当前实现与训练配置
 
 以 B 组固定 CFHS 相机和完整 QGSFM 为基础，为 Face 基础位移添加有界姿态残差。
 训练为 Mouth 50k → Face 50k → Fuse 10k；6k–9k渐进启用残差，之后共同训练。
@@ -751,236 +766,213 @@ Fuse首次前向前冻结几何和全部运动，沿用原外观微调。推理�
 
 ## 15. 三个创新点之间的关系
 
-QGSFM 建模音频/AU驱动的空间与尺度相关形变；CFHS离线生成稳定相机；
-PCV-DF以相机和当前模型的可见性为条件，提供有界局部位移补偿。
-三者不共享可优化相机。原D组仍可作为独立对照运行。
+三个创新点统一服务于**单目监督下可靠、细粒度的 Gaussian 面部形变建模**，分别作用于坐标基础、条件表达和观测适应三个层次。
 
-## 16. 历史在线位姿方案的论文叙事（不作为 PCV-DF 的实现说明）
+| 层次 | 方法 | 核心作用 |
+| --- | --- | --- |
+| 坐标基础（Align） | CFHS | 离线校准相机，减少全局跟踪误差对局部形变学习的干扰 |
+| 条件表达（Modulate） | QGSFM | 融合音频/AU 空间条件，并适配 Gaussian 的空间尺度，形成基础运动场 |
+| 观测适应（Refine） | PCV-DF | 根据当前姿态和逐点可见性，为基础 Face 位移提供有界残差 |
 
-### 16.1 建议的核心问题
+执行顺序为 CFHS 离线预处理 → QGSFM 基础形变 → PCV-DF 观测感知残差 → Face/Mouth 渲染融合。三者不共享可优化相机；PCV-DF 不更新相机外参。原 D 组在线 UVW 位姿优化保留为历史独立对照，不属于当前三创新点及论文主线。
 
-论文不宜把问题简单写成“TalkingGaussian 的调制图分辨率不够”或“我们增加若干模块”。这种表述
-容易被审稿人理解为局部工程改动，而且 CFHS 与 Face branch 看起来缺少联系。
+## 16. 当前论文的叙事建议
 
-更合适的核心问题是：
+### 16.1 建议的核心问题与研究定位
 
-> Talking head Gaussian avatars require local audio-driven deformation to be learned in a stable spatial
-> coordinate system. Existing motion fields do not explicitly align heterogeneous driving signals with
-> facial regions and Gaussian spatial scales, while unreliable large-pose tracking further corrupts the
-> coordinate system in which these local motions are learned.
+**研究任务：** 单目视频训练的个体化音频驱动三维说话人合成（person-specific audio-driven 3D talking head synthesis from monocular video）。
 
-对应的中文问题定义是：
+**核心技术问题：** 单目视频监督下可靠、细粒度的 Gaussian 面部形变建模（Reliable Facial Deformation Learning under Monocular Supervision）。
 
-> 音频驱动的 Gaussian 数字人需要在稳定的空间坐标中学习局部面部形变。然而，现有 motion
-> field 缺少对异构驱动条件、局部空间区域和 Gaussian 表征尺度的显式对齐；大姿态下不可靠的
-> 头姿跟踪又会破坏这种空间对应关系，最终造成局部运动表达不足和全局头部抖动。
+**研究目标：** 提高说话人合成的视觉保真度、局部运动表现及时间稳定性。
 
-这个问题可以概括为：
+不再将“极端大姿态下的稳定性”作为论文成立的前提。现有训练视频不包含充分的接近 90° 姿态样本，因此自然头动、表情变化、局部遮挡和较大幅度转头应作为影响形变学习的因素及专项分析场景，而非论文主张已解决的极端姿态泛化任务。
 
-```text
-Reliable and Scale-Aligned Gaussian Motion Learning
+TalkingGaussian 通过持久 canonical Gaussian 表示与 Face–Mouth decomposition 学习动态人脸。二维重建监督同时受到驱动条件、Gaussian 空间表示、全局相机位姿以及当前观察状态的影响。较低的二维重建误差并不必然意味着准确的三维运动。在这一框架中，本文关注以下三个彼此关联的问题：
 
-               What drives the motion?
-                         │
-                  SQAF
-       Audio–AU spatial alignment
-                         │
-                         ▼
-             Where and at what scale?
-                         │
-                  GSAM
-       Gaussian-scale-aware routing
-                         │
-                         ▼
-           In which coordinate system?
-                         │
-               CFHS initialization + UVW-guided online pose refinement
-```
+| 技术问题 | 对应方法 | 目标 |
+| --- | --- | --- |
+| 异构条件与非均匀空间表征的适配不足 | QGSFM（SQAF + GSAM） | 增强面部基础形变表达 |
+| 全局位姿误差可能干扰非刚性形变学习 | CFHS | 提供可靠的坐标基础 |
+| 基础形变场缺少当前局部观测条件 | PCV-DF | 补偿与观察条件相关的残余重建误差 |
 
-三个创新点覆盖相互关联的层次：QGSFM 联合处理 **condition alignment** 和
-**scale alignment**，CFHS 提供离线 **coordinate initialization**，固定 UVW 对应将
-**coordinate reliability** 延伸到训练过程。
+英文问题定义：
+
+> Learning reliable facial deformations from monocular talking-head videos remains challenging because heterogeneous driving signals act differently across facial regions and Gaussian spatial scales, imperfect head-pose estimates may interfere with non-rigid motion learning, and changing visibility provides uneven constraints on local geometry. We investigate a Gaussian deformation framework that combines adaptive conditional modulation, canonical pose refinement, and observation-aware residual deformation to improve visual fidelity and temporal consistency.
+
+中文问题定义：
+
+> 单目说话视频中的面部形变学习同时受到驱动条件表达、全局坐标可靠性与局部观察状态的影响。音频与上半脸 AU 在不同面部区域的作用存在差异，非均匀 Gaussian 基元具有不同的空间表征尺度；头部位姿估计误差可能干扰非刚性运动学习，而自然头动和表情变化又会改变局部可见性与投影约束。因此，本文研究如何在可靠的规范坐标基础上构建具有空间、尺度及观测条件适应能力的 Gaussian 面部形变模型，以改善合成质量和时间一致性。
 
 ### 16.2 论文故事的逻辑顺序
 
-建议 Introduction 按以下顺序展开。
+建议 Introduction 按五段组织，Method 按实际执行顺序组织。三个创新点的编号可以保留，但方法章节建议先介绍 CFHS，再介绍 QGSFM 和 PCV-DF。
 
-#### 第一段：TalkingGaussian 的优势与基本前提
+#### 第一段：研究背景与任务
 
-TalkingGaussian 通过 persistent Gaussian fields 和 Face–Mouth decomposition 获得高效、结构
-稳定的说话人渲染。其关键过程是：在 canonical Gaussian field 上查询空间特征，根据音频和表情
-预测形变，再通过跟踪得到的相机姿态进行渲染。
+介绍音频驱动说话人合成的应用，以及 3DGS 在实时渲染和高保真个体化头像中的潜力。TalkingGaussian 通过持久 Gaussian 基元与 Face–Mouth 分解表示面部动态。本文沿用单目个体化训练及双分支框架，不主张单图泛化或免训练的新身份合成。
 
-这里自然引出一个隐藏前提：准确的动画要求 **驱动条件、Gaussian 空间表示和相机坐标三者保持
-一致**。
+#### 第二段：单目监督下可靠面部形变学习的挑战
 
-#### 第二段：条件与空间区域没有显式对齐
-
-语音和 AU 是两种异构驱动信号。语音主要描述发音状态，AU 描述眼部和上半脸表情。将它们作为
-全局向量送入 deformation MLP，虽然可以产生运动，但没有明确建模两类条件在不同面部区域的
-相对作用。
-
-由此提出第一个观察：
-
-> A global condition vector tells the network what happens, but does not explicitly tell it where each
-> driving source should dominate.
-
-QGSFM 的第一个组成部分因此引入 learned plane queries。query 提供 canonical 空间模板，空间 gate 再决定
-每个位置更依赖 audio candidate 还是 AU candidate，生成空间条件化的 modulation feature。
-
-#### 第三段：固定调制分辨率与 Gaussian 尺度不匹配
-
-即使获得了空间调制图，单一 `16×16` 分辨率仍对所有 Gaussian 一视同仁。Gaussian field 本身是
-多尺度且非均匀的：不同 Gaussian 的尺寸和各向异性不同，densification 后的局部结构也具有更细
-的空间支持范围。
-
-由此提出第二个观察：
-
-> A single modulation resolution cannot simultaneously preserve smooth regional motion and resolve local
-> high-frequency deformation for heterogeneous Gaussians.
-
-QGSFM 的第二个组成部分从共享 `F16` 构建 `8/16/32` modulation pyramid，并让每个 Gaussian 根据静态
-HashGrid 特征和 detached canonical scale 学习一组尺度混合权重。这里应使用“learns to select or
-mix suitable modulation resolutions”，不要在没有可视化证据时直接声称“小 Gaussian 一定选择
-32×32”。
-
-#### 第四段：不稳定相机坐标会污染局部形变学习
-
-前两个模块都依赖 canonical Gaussian 坐标和每帧相机姿态。当大 yaw 导致自遮挡时，可用
-landmark 变少，轮廓点的像素位置与真实表面位置也更难稳定对应，容易污染粗 3DMM pose。相机
-误差会被训练过程吸收到 Gaussian deformation 中，使网络用局部非刚性形变补偿全局刚性误差，
-并在渲染中表现为整体头部抖动。
-
-由此提出第三个观察：
-
-> Scale-aware local motion remains ill-posed when the global camera coordinate is temporally unreliable.
-
-第二个创新点 CFHS 在训练前建立人物专属 canonical 特征模板，使每帧直接对齐同一模板，
-再用连续可靠性融合和全序列 SE(3) 时间约束得到相机初值。第三个创新点利用多视角固定
-Gaussian UVW 对应，让当前头像的渲染结果在训练中进一步校准训练帧相机。
-
-#### 第五段：方法闭环
-
-最终方法形成以下闭环：
+从基础渲染关系出发：
 
 ```text
-CFHS provides the initial camera trajectory
-                │
-                ▼
-fixed UVW correspondences guide online pose refinement
-                │
-                ▼
-SQAF aligns audio/AU with spatial regions
-                │
-                ▼
-GSAM aligns modulation resolution with local representation
-                │
-                ▼
-deformation MLP predicts local face motion in the refined coordinate system
+Δx_base = Fθ(x, audio, AU)
+I_hat = Renderer(G_deformed, K, R, T)
 ```
 
-论文的主张应落在“更可靠、更细致的 motion learning”上，而不是仅强调网络更复杂。
+同一二维重建误差可能涉及基础形变、相机投影、遮挡和外观等不同因素。更强的网络容量或更低的 RGB 误差不保证真实三维运动更加准确。因此，本文将问题分解为条件表达、坐标基础和观测适应三个层次，而不将研究限定为极端头部姿态。
+
+#### 第三段：条件与空间表征适配，引出 QGSFM
+
+原始 TalkingGaussian 已具备逐点音频/AU 注意力与多层 HashGrid 空间编码，其不足不是完全缺少空间感知，而是缺少显式共享规范空间中的动态异构条件融合及 Gaussian 尺度感知的条件调制。
+
+SQAF 采用可学习三平面 query 构造逐位置门控融合特征；GSAM 从共享 F16 建立 8/16/32 调制金字塔，并根据空间编码及基础尺度学习混合权重，再通过 FiLM 形成基础形变所需的动态空间特征。二者是一个连续调制方法，不拆成两项独立贡献。
+
+#### 第四段：全局坐标与局部观测可靠性，引出 CFHS 和 PCV-DF
+
+粗 3DMM 跟踪误差可能被局部非刚性形变吸收。CFHS 在训练前利用 DenseMarks 特征、表情解耦的个体模板、连续置信度及全序列残差时间约束修正逐帧相机外参，为双分支训练提供坐标基础。
+
+即使相机校准更可靠，局部观测不均衡仍可能存在。PCV-DF 以固定相机和基础形变后的 Gaussian 为输入，通过低分辨率深度/alpha 预渲染获取逐点可见性近似，结合姿态与视线条件预测有界位移残差。它不继续修正相机，也不替代基础音频运动场。
+
+需要强调，较大转头只是上述问题的典型场景之一；当前方法关注的是观察条件相关的渲染残差，而非证明真实面部表情应随相机视角变化。
+
+#### 第五段：完整框架及方法贡献
+
+全文的统一逻辑为 **Align → Modulate → Refine**：
+
+```text
+Monocular talking-head video
+              |
+              v
+  CFHS: canonical pose refinement
+   Reliable coordinate foundation
+              |
+              v
+  QGSFM: SQAF + GSAM + FiLM
+   Adaptive conditional deformation
+              |
+              v
+  PCV-DF: pose + visibility + bounded residual
+   Observation-aware refinement
+              |
+              v
+  Face/Mouth Gaussian rasterization and fusion
+              |
+              v
+  High-fidelity, temporally consistent synthesis (objective)
+```
+
+该流程表达的是模块之间的依赖和研究目标，而不是已被证明的严格因果解耦或联合相机优化闭环。
 
 ### 16.3 可以直接用于论文的贡献表述
 
-英文 contribution list 可以写成：
+以下为方法贡献候选表述；最终强度应随消融和相关工作对比结果调整。
 
-1. **Query-Guided Scale-Aware Face Modulation (QGSFM).** We introduce a unified face modulation method
-   that first employs learnable canonical plane queries to spatially gate audio and upper-face AU
-   conditions, and then constructs a shared multi-resolution modulation pyramid with a Gaussian-level
-   router conditioned on static spatial features and canonical Gaussian scales. This enables each facial
-   Gaussian to receive source-aware and scale-adaptive modulation before FiLM-based deformation.
-2. **Canonical Feature Head Stabilizer (CFHS).** We build an expression-insensitive identity template from
-   reliable multi-view canonical features, directly align every frame to this shared template, and combine
-   continuous alignment confidence with full-sequence SE(3) temporal refinement for stable camera transforms.
-3. **Fixed-UVW-Guided Alternating Pose Refinement.** We robustly bind canonical UVW descriptors to facial
-   Gaussians using reliable multi-view observations, then alternate per-frame camera updates driven by
-   stable-region UVW/RGB rendering consistency with Face and Mouth reconstruction.
+**英文：**
 
-中文表述可以写成：
+1. **Query-Guided Scale-Aware Face Modulation (QGSFM).** We introduce a unified modulation mechanism that employs learnable canonical plane queries for spatially adaptive audio–AU fusion, followed by a shared multi-resolution modulation pyramid and Gaussian-level scale routing. This enables facial Gaussians to receive spatially and scale-adaptive conditioning for base deformation prediction.
+2. **Canonical Feature Head Stabilizer (CFHS).** We develop an offline pose refinement procedure based on pretrained DenseMarks features, combining an expression-decoupled identity-specific canonical template with continuous alignment confidence and full-sequence temporal regularization of pose increments, aiming to reduce the interference of tracking errors with non-rigid deformation learning.
+3. **Pose-Conditioned Visibility-Aware Deformation Field (PCV-DF).** We introduce a bounded residual deformation branch that conditions local Face Gaussian displacement on camera pose, viewing directions, and per-Gaussian visibility descriptors derived from a depth–alpha pre-rendering pass. It refines base deformations under fixed camera poses without replacing the primary audio-driven motion field.
 
-1. 提出查询引导尺度感知人脸调制方法（QGSFM）：首先基于可学习三平面 query 对音频和 AU
-   条件进行逐位置门控融合，再通过共享多分辨率调制金字塔和 Gaussian 级路由器，为不同空间
-   位置与尺度的 Gaussian 自适应混合调制分辨率；
-2. 提出 Canonical 特征头部稳定器（CFHS）：从可靠多视角观测构建表情不敏感的人物模板，
-   将每帧直接对齐共享模板，并结合连续置信度与全序列 SE(3) 时间约束生成稳定相机轨迹。
-3. 提出固定 UVW 对应引导的交替位姿优化：通过多视角可靠观测为 Face Gaussian 绑定规范特征，
-   在双分支训练中交替进行稳定区域的渲染位姿校准与原有 Face/Mouth 重建。
+**中文：**
 
-### 16.4 摘要中的一句话方法概括
+1. 提出查询引导尺度感知人脸调制方法（QGSFM），通过可学习三平面 query 实现音频与上半脸 AU 的空间自适应融合，构建共享多分辨率调制金字塔与 Gaussian 级尺度路由，使基础运动场获得与局部区域和 Gaussian 表征尺度相适配的驱动条件。
+2. 设计 Canonical 特征头部稳定器（CFHS），基于预训练 DenseMarks 特征构建分离表情相关变化的个体规范模板，结合连续置信度及全序列位姿增量时间正则进行离线姿态校准，旨在减少全局跟踪误差对局部非刚性形变学习的干扰。
+3. 提出姿态条件化的可见性感知形变场（PCV-DF），利用当前模型的深度/alpha 预渲染构建逐 Gaussian 可见性描述，并结合姿态和视线条件预测有界位置残差，在固定相机下精细化 QGSFM 的基础 Face 形变。
 
-可以使用下面这句作为摘要方法部分的基础：
+CFHS 的独立新颖性需要相对 DenseMarks 跟踪应用的对照支持；PCV-DF 的可见性贡献需要相对等容量残差和仅姿态条件的对照支持。
 
-> We present a reliable and scale-aligned Gaussian motion framework that first stabilizes large-pose
-> camera trajectories with CFHS, refines training-frame poses through fixed-UVW rendering consistency,
-> then spatially fuses audio and AU conditions through SQAF and routes facial Gaussians across
-> multi-resolution modulation fields with GSAM.
+### 16.4 摘要中的方法概括
 
-对应中文：
+**英文：**
 
-> 我们提出一种可靠且尺度对齐的 Gaussian 运动建模框架：先由 CFHS 提供离线相机初值，
-> 再用固定 UVW 渲染一致性校准训练帧位姿，同时通过 SQAF 与 GSAM 学习空间化、尺度自适应
-> 的面部形变。
+> We present a Gaussian talking-head framework for reliable facial deformation learning from monocular videos. It refines camera poses using expression-decoupled canonical feature alignment, learns spatially and scale-adaptive audio–AU modulation for base deformation, and incorporates pose-conditioned visibility-aware residuals to refine local facial Gaussian displacements.
+
+**中文：**
+
+> 本文提出一种面向单目视频的可靠 Gaussian 面部形变建模框架：首先通过表情解耦的规范特征对齐校准相机位姿，其次采用查询引导的空间融合与尺度感知调制学习基础面部形变，最后利用姿态和逐 Gaussian 可见性条件生成有界位置残差，以改善说话人合成的视觉保真度和时间一致性。
+
+摘要的结果部分待完整 baseline、消融和专项实验完成后补写，不预先声称达到 SOTA、恢复真实三维运动或解决极端姿态泛化。
 
 ### 16.5 标题方向
 
-如果实验结果同时证明局部质量和大姿态稳定性，可以考虑：
+推荐标题（不限定极端头部姿态）：
 
-- **Reliable and Scale-Aligned Gaussian Motion Fields for Talking Head Synthesis**
-- **ScaleTalkGaussian: Scale-Aligned Motion Fields with Canonical Pose Stabilization**
-- **Stable Gaussian Talking Heads via Query-Guided Modulation and Scale-Aware Routing**
+- **Reliable Facial Deformation Learning for High-Fidelity Audio-Driven Gaussian Talking Heads**
+- **Align, Modulate, and Refine: Reliable Gaussian Deformation for Audio-Driven Talking Heads**
+- **ModulationTalk: Scale-Adaptive and Observation-Aware Deformation for Gaussian Talking Heads**
 
-第一种覆盖三个创新点且不把论文标题绑定在某一个实现细节上。第二种更强调方法名称，
-但需要全文统一使用该名称。第三种更具体，适合实验主要围绕 Face branch 和稳定性展开的情况。
+第一种强调统一研究问题，第二种体现三个模块的实际流程，第三种突出主要网络贡献。若后续时序指标和视觉证据充分，可在标题中进一步强调 temporal stability。方法名称为暂定，投稿前需检查重名。
 
 ### 16.6 论文中需要避免的表述
 
-- 不要把 learned plane query 描述成显式人脸语义分割。当前 gate 是从重建监督中学习的空间权重，
-  没有区域语义标签；
-- 不要声称 router 必然建立“大 Gaussian→低分辨率、小 Gaussian→高分辨率”的单调映射。当前
-  router 同时读取空间特征和尺度描述符，输出是学习到的混合权重；
-- 不要把 CFHS 描述成 jointly optimizing 3D geometry and pose。当前实现固定 3DMM geometry，
-  优化每帧姿态的 SE(3) 增量，并在整段修正序列上施加时间约束；
-- 不要把 DenseMarks 本身描述为本文创新。当前创新点是人物模板构建、直接姿态对齐、连续
-  可靠性融合和全序列时间优化组成的稳定流程；
-- 不要声称 Face branch 动态修改 opacity 或 SH color。网络虽然输出 `d_opa`，当前 renderer 没有
-  应用它，实际动态更新的是 position、rotation 和 scale；
-- 不要仅凭总体 PSNR/LPIPS 证明尺度路由或头部稳定。每个主张都需要对应证据。
-- 不要将 UVW 在线优化描述成验证帧的位姿学习，或声称它已在所有质量指标上超过仅用 CFHS；
-  训练帧在线修正与验证帧离线位姿应分别说明。
+- 不将接近 90° 的极端头部姿态、训练姿态范围外泛化或严重自遮挡恢复作为已验证的贡献；报告实际姿态范围和数据分布。
+- 不声称原始 TalkingGaussian 完全没有空间条件注意力或多尺度编码。本文区别在显式规范空间动态融合及 Gaussian 尺度感知的条件调制。
+- 不把 learned plane query 或门控图描述为显式语义分割；不声称尺度路由必然形成大小与分辨率的单调映射，需用可视化及消融验证。
+- 不把 CFHS 描述为联合优化三维几何和相机、严格刚性/非刚性解耦，或严格基于 SE(3) 流形的测地线时序优化。当前实现固定 3DMM identity 和 expression，优化六维位姿增量，并在归一化增量参数上进行时间正则。
+- 不把 DenseMarks 特征、人物相关 UVW 参考或基于 UVW 的头部跟踪本身作为本文首次提出的技术。CFHS 的回归截距对应中心化表情的基准状态，不等于严格中性表情；表情不变性需要实验支持。
+- 不把 PCV-DF 描述为相机优化或真实可见性监督。可见性来自模型自身的预渲染，作为残差 MLP 条件输入，不强制不可见点的残差为零。每轴位移上限是模型世界坐标单位，不是毫米。
+- 不声称 PCV-DF 恢复真实视角无关三维形变。姿态条件可能导致视角相关的几何变化；应区分目标视角渲染改善和三维一致性，并报告固定音频/AU 的相机扫描结果。
+- 不声称 Face branch 直接动态修改 opacity 或 SH color。网络虽然输出 `d_opa`，当前 renderer 未应用它；基础动态更新是 position、rotation、scale，PCV-DF 直接增加的仅为 XYZ 残差。
+- 不以总体 PSNR/LPIPS 代替局部运动、姿态质量、时序稳定性或可见性有效性的直接证据。不把递进消融解释为已证明协同作用。
+- 原在线 UVW 位姿优化不属于当前论文的第三创新点；不将其算法、贡献或历史结果与 PCV-DF 混用。
 
 ### 16.7 建议的实验叙事与消融
 
-为了验证三个创新点及 QGSFM 内部两个子模块的作用，建议至少设置以下递进消融：
+#### 16.7.1 当前递进消融与初步证据
 
-| 实验 | SQAF | Modulation pyramid | Scale router | CFHS | 在线 UVW 位姿 | 回答的问题 |
-| --- | --- | --- | --- | --- | --- | --- |
-| A0 TalkingGaussian baseline |  |  |  |  |  | 原始性能 |
-| A1 global/ungated modulation |  |  |  |  |  | 仅增加调制是否有效 |
-| A2 SQAF | ✓ |  |  |  |  | 空间条件融合是否有效 |
-| A3 multi-scale uniform average | ✓ | ✓ |  |  |  | 多尺度本身是否有效 |
-| A4 GSAM | ✓ | ✓ | ✓ |  |  | 自适应路由是否优于平均融合 |
-| A5 QGSFM＋CFHS | ✓ | ✓ | ✓ | ✓ |  | 离线位姿校准是否进一步改善结果 |
-| A6 QGSFM＋CFHS＋在线 UVW | ✓ | ✓ | ✓ | ✓ | ✓ | 训练内位姿校准的增量效果 |
+当前五视频平均实验中，Baseline、A、B 和完整模型已获得初步结果。下表仅保留用户已提供的主要指标；完整模型在原实验表中记为 B1，论文汇报统一为 C。
 
-此前五视频位姿消融以相同 QGSFM 配置比较 **A：粗 3DMM、B：CFHS、
-C：CFHS＋双分支交替位姿优化**。此前实验对应表中的 A4/A5/A6，但不代替 SQAF 与
-GSAM 的单独消融。比较 B 与 C 时须保持数据划分、训练预算与评价协议一致。
+| 实验 | QGSFM | CFHS | PCV-DF | PSNR ↑ | SSIM ↑ | LPIPS ↓ | FID ↓ | LMD_px ↓ | tOF_px ↓ |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| TalkingGaussian baseline | — | — | — | 28.50926 | 0.88044 | 0.06316 | 14.51972 | 2.966624 | 0.484457 |
+| A | ✓ | — | — | 28.61468 | 0.88214 | 0.06220 | 15.19260 | 3.013485 | 0.497804 |
+| B | ✓ | ✓ | — | 29.12732 | 0.89388 | 0.05836 | 14.81080 | 3.011977 | 0.443139 |
+| C（原 B1） | ✓ | ✓ | ✓ | 29.32848 | 0.89598 | 0.05660 | 13.12114 | 2.935350 | 0.434181 |
 
-对应证据建议如下：
+初步观察：
 
-- QGSFM/SQAF 子模块：全脸与上半脸/下半脸区域的 PSNR、LPIPS、landmark error；audio/AU gate
-  heatmap；去掉 query、去掉 gate、固定平均 gate 的消融；
-- QGSFM/GSAM 子模块：固定 `8×8`、固定 `16×16`、固定 `32×32`、uniform multi-scale 和 learned
-  router 对比；按 Gaussian scale 分组统计 routing weights；嘴角、眼睑等局部 crop 的质量；
-- CFHS：按 yaw 区间报告 LVD、tOF、Flow Warp Error 和 pose acceleration；与粗 3DMM、
-  普通轨迹平滑、无连续置信度、无时间约束以及通用/人物/表情不敏感模板对比；重点展示
-  ‘转头—遮挡—返回’序列；
-- 固定 UVW 在线优化：报告可绑定 Gaussian 比例、可靠 UVW 像素覆盖率、候选位姿接受率，
-  并对已知旋转/平移扰动直接测量恢复误差；再比较 B/C 的质量与时间指标，尤其检查
-  大 yaw、遮挡及返回片段；
-- 完整模型：PSNR、SSIM、LPIPS、FID、CSIM 等总体指标，以及 lip synchronization 指标。总体
-  图像质量与时间稳定性应分别报告，避免单一指标承担全部结论。
+- QGSFM 单独加入后，PSNR、SSIM、LPIPS 改善，但 FID、LMD 和 tOF 退步，不能声称它独立改善所有稳定性指标。
+- B 相比 A 的 PSNR 增加约 0.513 dB，tOF 下降约 0.05467；C 相比 B 的 PSNR 增加约 0.201 dB，FID 下降约 1.690，LVD 则由 3.266597 增至 3.286799。
+- 完整模型相比原始基线的 PSNR 增加约 0.819 dB，LPIPS 下降约 10.39%，tOF 下降约 10.38%，Flow Warp Error Excess 下降约 20.37%。上述是五视频平均初步结果，并非显著性检验或外部模型比较结论。
+- 当前递进结果支持继续验证“基础形变表达 → 坐标可靠性 → 观测适应”的研究假设，但不能单独证明三者的独立效应及交互作用。补充去 QGSFM、去 CFHS 等组合对照，统一新旧实验组标签，保留原始记录以便追溯。
 
-只有当这些消融支持对应假设后，摘要和结论中才使用“improves spatial specialization”、
-“adapts modulation scale”或“reduces large-pose jitter”等结果性表述。
+#### 16.7.2 QGSFM：条件与尺度适配的机制验证
+
+- SQAF：比较原始注意力、无 query 或无空间门控、固定平均门控和完整空间门控；尽可能控制网络容量及训练预算。
+- GSAM：比较固定 8/16/32 分辨率、均匀多尺度融合及学习式路由；按基础尺度和区域统计路由权重。
+- 同时报告全脸、上半脸与口唇局部指标，并展示 audio/AU gate heatmap、不同发音/表情下的调制图以及局部渲染 crop。不能只凭全局 PSNR 证明空间专门化。
+
+#### 16.7.3 CFHS：坐标可靠性的机制验证
+
+- 比较粗 3DMM、普通轨迹平滑、普通 DenseMarks 特征对齐、universal/identity/expression_invariant 模板及去连续置信度、去时序正则版本。
+- 条件允许时公平比较 DenseMarks + VHAP 跟踪；统一坐标约定、输入和评价方式，说明其与当前 3DMM 的差异。
+- 在共同参考姿态上施加已知旋转和平移扰动，测量相对参考的恢复误差，并报告独立关键点重投影误差及修正轨迹的时间统计。参考跟踪不是严格真值。
+- 检查表情变化与自然转头共同出现时的结果；对最终实际应用的相机重新计算特征对齐误差，避免将候选优化误差等同于最终位姿误差。
+- 模板来自训练帧；如重建评价使用验证 RGB 进行离线相机校准，应如实披露输入条件，不宣称完全不使用目标图像。
+
+#### 16.7.4 PCV-DF：观测条件的独立作用
+
+使用 `docs/pcv_df.md` 中的同一 6k checkpoint 分叉协议：
+
+| 组别 | 残差网络 | Pose | Visibility | 研究问题 |
+| --- | --- | --- | --- | --- |
+| B | 无有效残差 | — | — | 基础模型 |
+| P0 | 等容量残差 | — | — | 网络容量增量 |
+| P1 | 等容量残差 | ✓ | — | 姿态条件增量 |
+| P2 | 等容量残差 | ✓ | ✓ | 逐 Gaussian 可见性增量 |
+
+P0/P1/P2 参数量一致，但完整模式增加预渲染计算。只有 P2 相对 P1 的稳定收益才能支持可见性的独立贡献；P2 相对 B 的总体改善不足以完成这一归因。
+
+- 使用共同参考位姿统计实际 yaw 范围、分组样本数及各组指标；可以使用训练分位数定义相对姿态区间，但不能把它直接等同于真实解剖学角度或极端姿态。
+- 基于共同参考模型分析不同可见性变化程度的帧或区域，检查局部重建增益；观察门控、残差幅度、饱和比例及可见性描述的关系。
+- 固定音频/AU，连续改变相机观察方向，检查轮廓跳变、几何残差和跨视角一致性；报告推理 FPS、额外预渲染耗时及显存。
+
+#### 16.7.5 完整系统与外部 Baseline
+
+统一视频划分、输入驱动条件、相机协议、图像分辨率和指标实现。报告 PSNR、SSIM、LPIPS、FID、LMD、tLPIPS、Stability、LVD、tOF、Flow Warp Error Excess，并补充音视频同步指标、推理速度及逐视频结果。区分自重建与未见音频驱动：后者不能用不存在的目标视频计算有参考指标，应评价同步性、自然性和时间一致性，并说明 AU 和头姿来源。
+
+建议优先评估原始 TalkingGaussian（ECCV 2024）、GaussianTalker（ACM MM 2024）、Audio-Plane、SyncTalk++（2025）和 GaussianHeadTalk（WACV 2026）；根据公开代码、训练条件与任务一致性确定最终名单。单图泛化方法若纳入，应另行说明协议差异，不直接混用不同设置的论文指标。
+
+最终应以实际实验支持的结论为准：面部形变表达、视觉保真度、局部运动和时序表现分别报告。大姿态相关结果是专项分析，不再作为全文唯一的研究依据。
